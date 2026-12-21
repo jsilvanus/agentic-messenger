@@ -21,6 +21,7 @@ import kotlinx.serialization.json.put
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.ConnectException
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -75,12 +76,20 @@ data class AidosEndpoint(val baseUrl: String, val token: String) {
  * policy still applies because the handlers are the same ones the embedded runner would call.
  */
 class AidosDesktopAgent(
-    private val endpoint: AidosEndpoint,
+    endpoint: AidosEndpoint,
     private val transport: HttpTransport = DefaultJavaHttpTransport(),
     /** Guards against a runtime that keeps asking for tools. */
     private val maxToolRounds: Int = 16,
+    /**
+     * Re-reads the discovery file. Called only when a request fails because the endpoint is stale (401, or the
+     * connection is refused, e.g. after an Aidos restart mints a new token). The request is retried once, and only
+     * when the file names a different endpoint, so a genuinely wrong token still fails fast (same rule as the
+     * Engine's AdminAuth).
+     */
+    private val rediscover: () -> AidosEndpoint? = { AidosEndpoint.discover() },
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private var current: AidosEndpoint = endpoint
 
     suspend fun executeTurn(
         model: String,
@@ -126,6 +135,19 @@ class AidosDesktopAgent(
         AmpAgentTurnResult(response.reply.orEmpty(), response.executed, response.steps)
     }
 
+    private suspend fun send(target: AidosEndpoint, path: String, body: JsonObject): String =
+        transport.postJson(target.baseUrl + path, mapOf("Authorization" to "Bearer ${target.token}"), body.toString())
+
+    /**
+     * True when the failure means the endpoint we hold is out of date: the connection was refused (Aidos is
+     * restarting or has moved), or Aidos answered 401 (the token belonged to a previous start). The 401 check
+     * matches the message [DefaultJavaHttpTransport] throws, since [HttpTransport] does not expose the status.
+     */
+    private fun Throwable.isStaleEndpoint(): Boolean =
+        generateSequence(this) { it.cause }.any { c ->
+            c is ConnectException || (c is IllegalStateException && c.message?.startsWith("HTTP 401:") == true)
+        }
+
     private class Step(
         val status: String,
         val runId: String?,
@@ -139,7 +161,14 @@ class AidosDesktopAgent(
     private class Call(val callId: String, val name: String, val arguments: JsonObject)
 
     private suspend fun post(path: String, body: JsonObject): Step {
-        val raw = transport.postJson(endpoint.baseUrl + path, mapOf("Authorization" to "Bearer ${endpoint.token}"), body.toString())
+        val raw = try {
+            send(current, path, body)
+        } catch (e: Exception) {
+            if (!e.isStaleEndpoint()) throw e
+            val fresh = runCatching { rediscover() }.getOrNull()?.takeIf { it != current } ?: throw e
+            current = fresh
+            send(fresh, path, body)
+        }
         val o = json.parseToJsonElement(raw).jsonObject
         o["error"]?.takeIf { it is JsonObject }?.let { err ->
             error("Aidos: ${err.jsonObject["message"]?.jsonPrimitive?.contentOrNull ?: "request failed"}")
