@@ -81,6 +81,86 @@ class AidosDesktopAgentTest {
         assertTrue(r.exceptionOrNull()!!.message!!.contains("more than 3"))
     }
 
+    private val restarted = AidosEndpoint("http://127.0.0.1:18081", "new-tok")
+
+    @Test
+    fun a401RereadsDiscoveryAndRetriesOnce() = runBlocking {
+        val calls = mutableListOf<String>()
+        val transport = HttpTransport { url, headers, _ ->
+            calls += "$url ${headers["Authorization"]}"
+            when {
+                url.startsWith("http://127.0.0.1:18080") -> throw IllegalStateException("HTTP 401: unauthorized")
+                url.endsWith("/v1/agent/turns") -> """{"status":"completed","reply":"ok","steps":1}"""
+                else -> error("unexpected $url")
+            }
+        }
+        var rediscovered = 0
+        val agent = AidosDesktopAgent(endpoint, transport, rediscover = { rediscovered++; restarted })
+        val result = agent.executeTurn("m", "s", "x", emptyList(), emptyList()).getOrThrow()
+        assertEquals("ok", result.replyText)
+        assertEquals(1, rediscovered)
+        assertEquals(
+            listOf(
+                "http://127.0.0.1:18080/v1/agent/turns Bearer tok",
+                "http://127.0.0.1:18081/v1/agent/turns Bearer new-tok",
+            ),
+            calls,
+        )
+    }
+
+    @Test
+    fun refusedConnectionRetriesOnceAgainstTheFreshEndpointForLaterRequests() = runBlocking {
+        val seen = mutableListOf<String>()
+        val transport = HttpTransport { url, _, _ ->
+            seen += url
+            when {
+                url.startsWith("http://127.0.0.1:18080") -> throw java.net.ConnectException("Connection refused")
+                url.endsWith("/v1/agent/turns") ->
+                    """{"status":"tool_calls","runId":"r","toolCalls":[{"callId":"a","name":"lookup","arguments":{"q":"x"}}]}"""
+                url.endsWith("/v1/agent/runs/r/tool-results") -> """{"status":"completed","reply":"done","steps":2}"""
+                else -> error("unexpected $url")
+            }
+        }
+        val agent = AidosDesktopAgent(endpoint, transport, rediscover = { restarted })
+        assertEquals("done", agent.executeTurn("m", "s", "x", emptyList(), listOf(lookup)).getOrThrow().replyText)
+        // The tool-results post goes straight to the new endpoint: the held endpoint was replaced.
+        assertEquals(
+            listOf(
+                "http://127.0.0.1:18080/v1/agent/turns",
+                "http://127.0.0.1:18081/v1/agent/turns",
+                "http://127.0.0.1:18081/v1/agent/runs/r/tool-results",
+            ),
+            seen,
+        )
+    }
+
+    @Test
+    fun staleEndpointIsNotRetriedWhenDiscoveryNamesTheSameOne() = runBlocking {
+        var attempts = 0
+        val transport = HttpTransport { _, _, _ -> attempts++; throw IllegalStateException("HTTP 401: bad token") }
+        val r = AidosDesktopAgent(endpoint, transport, rediscover = { endpoint }).executeTurn("m", "s", "x", emptyList(), emptyList())
+        assertEquals(1, attempts)
+        assertTrue(r.exceptionOrNull()!!.message!!.contains("401"))
+    }
+
+    @Test
+    fun staleEndpointFailsWhenAidosIsNotRunningAnymore() = runBlocking {
+        var attempts = 0
+        val transport = HttpTransport { _, _, _ -> attempts++; throw java.net.ConnectException("Connection refused") }
+        val r = AidosDesktopAgent(endpoint, transport, rediscover = { null }).executeTurn("m", "s", "x", emptyList(), emptyList())
+        assertEquals(1, attempts)
+        assertTrue(r.exceptionOrNull()!!.cause is java.net.ConnectException || r.exceptionOrNull() is java.net.ConnectException)
+    }
+
+    @Test
+    fun otherErrorsDoNotRereadDiscovery() = runBlocking {
+        var rediscovered = 0
+        val transport = HttpTransport { _, _, _ -> throw IllegalStateException("HTTP 500: boom") }
+        val r = AidosDesktopAgent(endpoint, transport, rediscover = { rediscovered++; restarted }).executeTurn("m", "s", "x", emptyList(), emptyList())
+        assertEquals(0, rediscovered)
+        assertTrue(r.exceptionOrNull()!!.message!!.contains("500"))
+    }
+
     @Test
     fun discoveryNeedsReadyStatusAndAgentApi() {
         fun file(text: String) = Files.createTempFile("engine", ".json").toFile().also { it.writeText(text); it.deleteOnExit() }
